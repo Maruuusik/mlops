@@ -1,0 +1,12 @@
+# Конвеер подготовки признаков: выгрузки domclick (Excel) -> CSV для train.py.
+# Запуск: dvc repro   |   Проверка статуса: dvc status
+stages:
+  features:
+    desc: Извлечение признаков из Excel-выгрузок domclick
+    cmd: python preprocess.py
+    deps:
+      - preprocess.py
+      - data
+    outs:
+      - features/raw_features.csv
+      - features/train_features.csv

@@ -87,6 +87,40 @@ API endpoint — <http://127.0.0.1:5500/api/numbers>.
 После предобработки получается 7 признаков: `total_meters`, `floors_count`,
 `rooms_1`, `rooms_2`, `rooms_3`, `first_floor`, `last_floor` (подробнее — в дизайн-документе).
 
+## Версионирование данных и признаков (DVC)
+
+Данные (`data/`) и признаки (`features/`) в git не хранятся — ими управляет DVC.
+В репозитории лежат только метаданные и описание пайплайна.
+
+```sh
+# 1. Данные: сгенерировать синтетическую выгрузку нужного формата
+python scripts/generate_sample_data.py --out data --files 4 --rows 300
+
+# 2. Поставить папку под контроль версий DVC и залить в remote
+dvc add data
+dvc remote add -d local ../mlops-dvcstore   # локальная папка; можно S3/GDrive/SSH
+dvc push
+
+# 3. Пересчитать признаки: data/*.xlsx -> features/*.csv
+dvc repro
+```
+
+| Файл | Назначение |
+|------|------------|
+| `data.dvc` | хеш версии папки `data/` (сами xlsx лежат в DVC-кеше и remote) |
+| `dvc.yaml` | стадия `features`: `python preprocess.py`, её зависимости и выходы |
+| `dvc.lock` | зафиксированные хеши входов и выходов стадии |
+| `scripts/generate_sample_data.py` | генератор синтетических выгрузок domclick |
+
+Воспроизведение на чистой машине:
+
+```sh
+git clone https://github.com/Maruuusik/mlops && cd mlops
+pip install -r requirements.txt
+dvc pull    # скачать data/ из remote
+dvc repro   # пересчитать features/
+```
+
 ## Содержание курса
 
 ### Тема 1. Введение в MLOps
