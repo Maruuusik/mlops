@@ -1,0 +1,14 @@
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+exclude = ["data", "features", "mlruns", "mlartifacts", ".dvc", "venv", ".venv"]
+
+[tool.ruff.lint]
+# Проверяем только то, что реально ломает код: неопределённые имена,
+# неиспользуемые импорты/переменные, синтаксис. Стилевые правила не включаем,
+# чтобы не переформатировать каркас курса.
+select = ["F", "E9"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

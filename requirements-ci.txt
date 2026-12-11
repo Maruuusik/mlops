@@ -1,0 +1,11 @@
+# Зависимости для CI: только то, что нужно линтеру и тестам сервиса.
+# Полный набор (dvc, mlflow, locust, haystack, jupyter) — в requirements.txt.
+flask
+flask-cors
+python-dotenv
+flask_httpauth
+pandas
+scikit-learn
+joblib
+pytest
+ruff

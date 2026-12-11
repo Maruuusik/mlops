@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Мониторинг сервиса прогноза цен</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; color: #1f2933; }
+        h1 { font-size: 22px; }
+        h2 { font-size: 17px; margin-top: 28px; }
+        .cards { display: flex; flex-wrap: wrap; gap: 12px; }
+        .card {
+            border: 1px solid #d7dde5; border-radius: 6px; padding: 12px 16px;
+            min-width: 170px; background: #fafbfc;
+        }
+        .card .label { font-size: 12px; color: #616e7c; text-transform: uppercase; }
+        .card .value { font-size: 20px; font-weight: bold; margin-top: 4px; }
+        table { border-collapse: collapse; width: 100%; font-size: 13px; }
+        th, td { border: 1px solid #d7dde5; padding: 6px 8px; text-align: left; }
+        th { background: #f0f3f7; }
+        tr:nth-child(even) td { background: #fafbfc; }
+        .ok { color: #0b8043; }
+        .err { color: #c5221f; }
+        .muted { color: #616e7c; font-size: 12px; }
+    </style>
+</head>
+<body>
+    <h1>Мониторинг сервиса прогноза цен на квартиры</h1>
+    <p class="muted">
+        Данные — таблица <code>prediction_logs</code> в SQLite. Страница обновляется кнопкой ниже,
+        автообновление — каждые 15 секунд.
+    </p>
+    <button onclick="location.reload()">Обновить</button>
+
+    <h2>Ключевые показатели</h2>
+    <div class="cards">
+        <div class="card">
+            <div class="label">Всего запросов</div>
+            <div class="value">{{ stats.total or 0 }}</div>
+        </div>
+        <div class="card">
+            <div class="label">Доля ошибок</div>
+            <div class="value {% if stats.error_rate > 5 %}err{% else %}ok{% endif %}">{{ stats.error_rate }}%</div>
+        </div>
+        <div class="card">
+            <div class="label">Средняя латентность</div>
+            <div class="value">{{ '%.1f'|format(stats.avg_latency_ms or 0) }} мс</div>
+        </div>
+        <div class="card">
+            <div class="label">Макс. латентность</div>
+            <div class="value">{{ '%.1f'|format(stats.max_latency_ms or 0) }} мс</div>
+        </div>
+        <div class="card">
+            <div class="label">Средний прогноз</div>
+            <div class="value">{{ '{:,.0f}'.format(stats.avg_prediction or 0).replace(',', ' ') }} ₽</div>
+        </div>
+        <div class="card">
+            <div class="label">Последний запрос</div>
+            <div class="value" style="font-size: 14px;">{{ stats.last_seen or '—' }}</div>
+        </div>
+    </div>
+
+    <h2>По моделям</h2>
+    <table>
+        <tr>
+            <th>Модель</th>
+            <th>Запросов</th>
+            <th>Средняя латентность, мс</th>
+            <th>Средний прогноз, ₽</th>
+        </tr>
+        {% for row in models %}
+        <tr>
+            <td>{{ row.model }}</td>
+            <td>{{ row.requests }}</td>
+            <td>{{ '%.1f'|format(row.avg_latency_ms or 0) }}</td>
+            <td>{{ '{:,.0f}'.format(row.avg_prediction or 0).replace(',', ' ') }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">Пока нет данных — отправьте запрос на <code>/api/numbers</code>.</td></tr>
+        {% endfor %}
+    </table>
+
+    <h2>Нагрузка по часам (UTC)</h2>
+    <table>
+        <tr>
+            <th>Час</th>
+            <th>Запросов</th>
+            <th>Средняя латентность, мс</th>
+        </tr>
+        {% for row in hours %}
+        <tr>
+            <td>{{ row.hour }}</td>
+            <td>{{ row.requests }}</td>
+            <td>{{ '%.1f'|format(row.avg_latency_ms or 0) }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="muted">Данных пока нет.</td></tr>
+        {% endfor %}
+    </table>
+
+    <h2>Последние запросы</h2>
+    <table>
+        <tr>
+            <th>Время (UTC)</th>
+            <th>Модель</th>
+            <th>Площадь</th>
+            <th>Комнат</th>
+            <th>Этаж / этажей</th>
+            <th>Прогноз, ₽</th>
+            <th>Латентность, мс</th>
+            <th>Статус</th>
+        </tr>
+        {% for row in rows %}
+        <tr>
+            <td>{{ row.created_at }}</td>
+            <td>{{ row.model }}</td>
+            <td>{{ row.total_meters }}</td>
+            <td>{{ row.rooms }}</td>
+            <td>{{ row.floor_number }} / {{ row.floors_count }}</td>
+            <td>{{ '{:,.0f}'.format(row.prediction or 0).replace(',', ' ') }}</td>
+            <td>{{ '%.1f'|format(row.latency_ms or 0) }}</td>
+            <td class="{% if row.status == 'error' %}err{% else %}ok{% endif %}">{{ row.status }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="muted">Запросов ещё не было.</td></tr>
+        {% endfor %}
+    </table>
+
+    <script>
+        setTimeout(function () { location.reload(); }, 15000);
+    </script>
+</body>
+</html>
