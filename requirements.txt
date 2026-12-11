@@ -1,5 +1,6 @@
 cianparser
 pandas
+openpyxl
 flask
 jupyter
 scikit-learn
