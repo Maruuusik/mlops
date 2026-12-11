@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Чат по объявлениям</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; color: #1f2933; }
+        .chat-container { max-width: 760px; margin: 0 auto; }
+        textarea, input[type="text"], input[type="password"] {
+            width: 100%; padding: 10px; margin-bottom: 10px;
+            border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box;
+        }
+        button {
+            padding: 10px 18px; background-color: #007bff; color: #fff;
+            border: none; border-radius: 4px; cursor: pointer;
+        }
+        button:hover { background-color: #0056b3; }
+        button:disabled { background-color: #8ab6e0; cursor: default; }
+        .answer {
+            white-space: pre-wrap; background: #f7f9fc; border: 1px solid #d7dde5;
+            border-radius: 6px; padding: 12px; margin-top: 14px; min-height: 24px;
+        }
+        .sources { margin-top: 14px; font-size: 13px; }
+        .sources li { margin-bottom: 6px; }
+        .muted { color: #616e7c; font-size: 12px; }
+        .error { color: #c5221f; }
+    </style>
+</head>
+<body>
+    <div class="chat-container">
+        <h2>Чат по объявлениям</h2>
+        <p class="muted">
+            Вопрос уходит в RAG-пайплайн: Ollama считает эмбеддинг, Haystack находит
+            похожие объявления (features/listings.db) и отвечает по их описаниям.
+            Нужен запущенный <code>ollama serve</code> с моделями
+            <code>qwen3:0.6b</code> и <code>nomic-embed-text</code>.
+        </p>
+
+        <input type="password" id="token" placeholder="Секретный токен">
+        <textarea id="question" rows="4" placeholder="Например: найди двухкомнатную квартиру с ремонтом рядом с метро"></textarea>
+        <button type="button" id="send" onclick="askQuestion()">Спросить</button>
+
+        <div class="answer" id="answer"></div>
+        <div class="sources" id="sources"></div>
+    </div>
+
+    <script>
+        async function askQuestion() {
+            const question = document.getElementById('question').value.trim();
+            const token = document.getElementById('token').value;
+            const answerBox = document.getElementById('answer');
+            const sourcesBox = document.getElementById('sources');
+            const button = document.getElementById('send');
+
+            if (!question) {
+                answerBox.className = 'answer error';
+                answerBox.innerText = 'Введите вопрос.';
+                return;
+            }
+
+            button.disabled = true;
+            answerBox.className = 'answer';
+            answerBox.innerText = 'Ищу подходящие объявления и формулирую ответ…';
+            sourcesBox.innerHTML = '';
+
+            try {
+                const response = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${token}`
+                    },
+                    body: JSON.stringify({ question: question })
+                });
+                const data = await response.json();
+
+                if (data['status'] === 'success') {
+                    answerBox.innerText = data['answer'];
+                    if (data['sources'] && data['sources'].length) {
+                        const items = data['sources'].map(function (src) {
+                            const price = src.price ? Number(src.price).toLocaleString('ru-RU') + ' ₽' : 'цена не указана';
+                            return `<li><a href="${src.url}" target="_blank">${src.title || src.id}</a> — ${src.city || ''}, ${price} (score ${src.score})</li>`;
+                        });
+                        sourcesBox.innerHTML = '<b>Источники:</b><ul>' + items.join('') + '</ul>';
+                    }
+                } else {
+                    answerBox.className = 'answer error';
+                    answerBox.innerText = 'Ошибка: ' + (data['data'] || 'не удалось получить ответ');
+                }
+            } catch (error) {
+                console.error('Ошибка:', error);
+                answerBox.className = 'answer error';
+                answerBox.innerText = 'Не удалось отправить запрос на сервер.';
+            } finally {
+                button.disabled = false;
+            }
+        }
+    </script>
+</body>
+</html>
