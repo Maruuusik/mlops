@@ -8,6 +8,8 @@ matplotlib
 black
 dvc
 mlflow
+haystack-ai
+ollama-haystack
 flask-cors
 boto3
 python-dotenv

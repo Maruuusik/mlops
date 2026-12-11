@@ -137,6 +137,40 @@ def dashboard():
     )
 
 
+# Чат по объявлениям (RAG на Haystack + Ollama)
+@app.route("/chat")
+def chat_page():
+    return render_template("chat.html")
+
+
+@app.route("/api/chat", methods=["POST"])
+@auth.login_required
+def chat():
+    data = request.get_json(silent=True) or {}
+    question = str(data.get("question", "")).strip()
+    if not question:
+        return {"status": "error", "data": "Пустой вопрос"}, 400
+
+    try:
+        top_k = int(data.get("top_k", 5))
+    except (TypeError, ValueError):
+        top_k = 5
+
+    try:
+        # haystack и ollama тяжёлые — импортируем только когда чат реально нужен
+        try:
+            from . import llm_chat
+        except ImportError:
+            import llm_chat
+        result = llm_chat.ask(question, top_k=top_k)
+    except (RuntimeError, ValueError) as exc:
+        app.logger.error(f"Chat error: {exc}")
+        return {"status": "error", "data": str(exc)}, 503
+
+    app.logger.info(f"Chat question: {question!r}, sources: {len(result['sources'])}")
+    return {"status": "success", "answer": result["answer"], "sources": result["sources"]}
+
+
 # Маршрут для обработки данных формы
 @app.route("/api/numbers", methods=["POST"])
 @auth.login_required

@@ -198,6 +198,47 @@ pytest
 | `tests/test_preprocess.py` | извлечение id и признаков из выгрузки, дедупликация, фильтрация битых строк |
 | `pyproject.toml` | конфигурация `ruff` (только ошибки, ломающие код) и `pytest` |
 
+## RAG-чат по объявлениям (Haystack + Ollama)
+
+Чат отвечает на вопросы вида «найди двушку с ремонтом рядом с метро», опираясь на
+тексты объявлений, а не только на числовые признаки.
+
+1. `extract_descriptions.py` собирает описания, адреса и метро в `features/listings.db`
+   (таблица `listings`, по одному объявлению на строку).
+2. `service/llm_chat.py` строит пайплайн: `OllamaTextEmbedder` → `InMemoryEmbeddingRetriever`
+   → `ChatPromptBuilder` → `OllamaChatGenerator`. Индекс эмбеддингов строится один раз
+   при первом запросе и кешируется в памяти процесса.
+3. `service/app.py` отдаёт страницу `/chat` и эндпоинт `POST /api/chat`.
+
+```sh
+python extract_descriptions.py     # data/*.xlsx -> features/listings.db
+ollama serve                       # локальный сервер Ollama
+ollama pull qwen3:0.6b             # генерация ответа
+ollama pull nomic-embed-text       # эмбеддинги для поиска
+python service/app.py              # форма чата: http://127.0.0.1:5000/chat
+```
+
+Запрос к API и ответ:
+
+```sh
+curl -X POST http://127.0.0.1:5000/api/chat \
+  -H "Authorization: Bearer $APP_TOKEN" -H "Content-Type: application/json" \
+  -d '{"question": "двушка с ремонтом рядом с метро", "top_k": 5}'
+```
+
+```json
+{
+  "status": "success",
+  "answer": "Подходящие варианты: ...",
+  "sources": [{"id": "100001", "url": "https://domclick.ru/card/sale__flat__100001",
+               "title": "2-комн. · 52,3 м² · 7/14 эт.", "city": "Москва",
+               "price": 14900000, "score": 0.83}]
+}
+```
+
+Если Ollama недоступен, `/api/chat` возвращает `503` с подсказкой, что именно
+запустить, — при этом прогноз цен, форма и дашборд продолжают работать.
+
 ## Содержание курса
 
 ### Тема 1. Введение в MLOps

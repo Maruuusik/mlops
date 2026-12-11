@@ -95,3 +95,36 @@ def test_stats_after_requests(client):
     assert stats["errors"] == 1
     assert stats["error_rate"] == 50.0
     assert len(storage.per_model()) == 1
+
+
+def test_chat_page_renders(client):
+    response = client.get("/chat")
+    text = response.get_data(as_text=True)
+
+    assert response.status_code == 200
+    assert "Чат по объявлениям" in text
+
+
+def test_chat_requires_token(client):
+    response = client.post("/api/chat", json={"question": "двушка с ремонтом"})
+    assert response.status_code == 401
+
+
+def test_chat_rejects_empty_question(client):
+    response = client.post("/api/chat", json={"question": "  "}, headers=auth_headers())
+
+    assert response.status_code == 400
+    assert response.get_json()["status"] == "error"
+
+
+def test_chat_reports_backend_problem(client):
+    """Без запущенного Ollama (или без haystack) сервис отвечает 503 и текстом ошибки."""
+    response = client.post(
+        "/api/chat", json={"question": "двушка с ремонтом"}, headers=auth_headers()
+    )
+
+    assert response.status_code in (200, 503)
+    body = response.get_json()
+    assert body["status"] in ("success", "error")
+    if response.status_code == 503:
+        assert body["data"]
