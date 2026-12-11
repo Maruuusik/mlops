@@ -4,3 +4,15 @@
 # Данные и признаки версионируются DVC, в git их не кладём
 data/
 features/
+
+# MLflow: локальный трекинг и реестр моделей
+mlruns/
+mlartifacts/
+mlflow.db
+metrics.json
+coefficients.json
+
+# Артефакты train.py
+test_predictions.csv
+predictions.png
+

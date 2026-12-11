@@ -121,6 +121,42 @@ dvc pull    # скачать data/ из remote
 dvc repro   # пересчитать features/
 ```
 
+## Эксперименты и реестр моделей (MLflow)
+
+Обучение идёт с логированием в MLflow, локальный трекинг хранится в `mlflow.db` (SQLite):
+
+```sh
+dvc repro                     # подготовить features/train_features.csv
+python train.py               # обучить linear / ridge / forest и выбрать лучшую по MAE
+mlflow ui --backend-store-uri sqlite:///mlflow.db   # UI на http://127.0.0.1:5000
+```
+
+Что попадает в эксперимент `flat_price`:
+
+| Сущность | Содержимое |
+|----------|------------|
+| Параметры | имя модели, число признаков, размер теста, seed, `log1p`-преобразование таргета |
+| Метрики | MAE, RMSE, R², MAPE + MAE на срезах по комнатности (`rooms_*`) и типу этажа (`floor_type_*`) |
+| Артефакты | `coefficients.json`, `test_predictions.csv`, `predictions.png` (факт vs прогноз) |
+| Модель | версия в Registry `LinReg`, лучшей присваивается алиас `champion` |
+
+Сервис загружает модель по алиасу `models:/LinReg@champion`, поэтому в прод
+попадает ровно та версия, которую `train.py` признал лучшей:
+
+```sh
+MODEL_NAME=lin_reg python service/app.py          # прогноз обученной моделью
+MODEL_NAME=baseline_const python service/app.py   # константный бейзлайн
+```
+
+Результаты запуска на синтетической выборке (1172 объявления, 4 города):
+
+| Модель | MAE, ₽ | RMSE, ₽ | R² |
+|--------|--------|---------|----|
+| `linear` | 2 761 411 | 3 519 856 | 0.562 |
+| `ridge` (champion) | 2 760 914 | 3 520 257 | 0.562 |
+| `forest` | 2 931 485 | 3 754 589 | 0.502 |
+| `baseline_const` (10 млн ₽) | 4 037 125 | — | — |
+
 ## Содержание курса
 
 ### Тема 1. Введение в MLOps
