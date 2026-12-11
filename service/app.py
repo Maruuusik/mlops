@@ -1,4 +1,6 @@
 import argparse
+import time
+
 from flask import Flask, render_template, request
 from logging.config import dictConfig
 
@@ -53,6 +55,11 @@ try:
 except ImportError:
     import predict as prediction_models
 
+try:
+    from . import db as storage
+except ImportError:
+    import db as storage
+
 # Модель по умолчанию задаётся в .env
 MODEL_NAME = config.get("MODEL_NAME", "baseline_const")
 
@@ -65,6 +72,51 @@ def load_predictor(name):
 
 
 app.config["predict"] = load_predictor(MODEL_NAME)
+app.config["model_name"] = MODEL_NAME
+
+
+def parse_features(data):
+    """Валидирует входные данные и возвращает признаки для predict.py."""
+    total_meters = float(data["area"])
+    floors_count = int(data["total_floors"])
+    rooms = int(data["rooms"])
+    floor = int(data["floor"])
+
+    if total_meters <= 0:
+        raise ValueError("Площадь должна быть больше нуля")
+    if floors_count <= 0:
+        raise ValueError("Этажей в доме должно быть больше нуля")
+    if not 1 <= floor <= floors_count:
+        raise ValueError("Этаж квартиры должен быть в пределах дома")
+    if rooms < 0:
+        raise ValueError("Количество комнат не может быть отрицательным")
+
+    return {
+        "total_meters": total_meters,
+        "floors_count": floors_count,
+        "rooms": rooms,
+        "floor": floor,
+        "rooms_1": rooms == 1,
+        "rooms_2": rooms == 2,
+        "rooms_3": rooms >= 3,
+        "first_floor": floor == 1,
+        "last_floor": floor == floors_count,
+    }
+
+
+def log_request(features, prediction, latency_ms, status="success", error=None):
+    """Пишет запрос в SQLite для дашборда; сбой логирования не ломает ответ."""
+    try:
+        storage.log_prediction(
+            model=app.config["model_name"],
+            features=features,
+            prediction=prediction,
+            latency_ms=latency_ms,
+            status=status,
+            error=error,
+        )
+    except Exception as exc:  # noqa: BLE001 — логирование не должно ронять сервис
+        app.logger.warning(f"Не удалось сохранить лог предсказания: {exc}")
 
 
 # Маршрут для отображения формы
@@ -73,41 +125,46 @@ def index():
     return render_template("index.html")
 
 
+# Мониторинг: агрегаты по логам предсказаний
+@app.route("/dashboard")
+def dashboard():
+    return render_template(
+        "dash.html",
+        stats=storage.stats(),
+        models=storage.per_model(),
+        hours=storage.hourly_volume(),
+        rows=storage.recent(50),
+    )
+
+
 # Маршрут для обработки данных формы
 @app.route("/api/numbers", methods=["POST"])
 @auth.login_required
 def process_numbers():
 
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
 
     app.logger.info(f"Requst data: {data}")
+    started = time.perf_counter()
     try:
-        total_meters = float(data["area"])
-        floors_count = int(data["total_floors"])
-        rooms_1 = int(data["rooms"]) == 1
-        rooms_2 = int(data["rooms"]) == 2
-        rooms_3 = int(data["rooms"]) == 3
-        first_floor = int(data["floor"]) == 1
-        last_floor = int(data["floor"]) == floors_count
-    except ValueError:
-        return {"status": "error", "data": "Ошибка парсинга данных"}
+        features = parse_features(data)
+    except (KeyError, TypeError, ValueError) as exc:
+        latency_ms = (time.perf_counter() - started) * 1000
+        message = "Ошибка парсинга данных" if isinstance(exc, (KeyError, TypeError)) else str(exc)
+        log_request(data, prediction=None, latency_ms=latency_ms, status="error", error=message)
+        return {"status": "error", "data": message}, 400
 
-    features = {
-        "total_meters": total_meters,
-        "floors_count": floors_count,
-        "rooms_1": rooms_1,
-        "rooms_2": rooms_2,
-        "rooms_3": rooms_3,
-        "first_floor": first_floor,
-        "last_floor": last_floor,
-    }
     row = [features[name] for name in prediction_models.FEATURES]
     try:
         price = int(app.config["predict"]([row])[0])
     except (NotImplementedError, RuntimeError) as exc:
+        latency_ms = (time.perf_counter() - started) * 1000
         app.logger.error(f"Model error: {exc}")
+        log_request(features, prediction=None, latency_ms=latency_ms, status="error", error=str(exc))
         return {"status": "error", "data": str(exc)}, 501
 
+    latency_ms = (time.perf_counter() - started) * 1000
+    log_request(features, prediction=price, latency_ms=latency_ms)
     return {"status": "success", "data": price}
 
 
@@ -120,8 +177,15 @@ if __name__ == "__main__":
         help="Имя модели из service/predict.py или путь к сохранённой .pkl модели",
         default=MODEL_NAME,
     )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Адрес, на котором поднимается сервис",
+    )
+    parser.add_argument("--port", type=int, default=5000, help="Порт сервиса")
     args = parser.parse_args()
 
     app.config["predict"] = load_predictor(args.model)
+    app.config["model_name"] = args.model
     app.logger.info(f"Use model: {args.model}")
-    app.run(debug=True)
+    app.run(host=args.host, port=args.port, debug=True)

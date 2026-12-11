@@ -16,3 +16,11 @@ coefficients.json
 test_predictions.csv
 predictions.png
 
+# Логи предсказаний и служебные каталоги
+service/predictions.db
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+
