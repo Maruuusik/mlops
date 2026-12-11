@@ -104,7 +104,7 @@ def process_numbers():
     row = [features[name] for name in prediction_models.FEATURES]
     try:
         price = int(app.config["predict"]([row])[0])
-    except NotImplementedError as exc:
+    except (NotImplementedError, RuntimeError) as exc:
         app.logger.error(f"Model error: {exc}")
         return {"status": "error", "data": str(exc)}, 501
 
