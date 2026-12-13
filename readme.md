@@ -10,7 +10,7 @@ MLOps-обвязка (DVC, MLflow, мониторинг, CI/CD, RAG-чат).
 
 ## Дизайн-документ
 
-Основной артефакт первой темы — [`disign_doc.md`](disign_doc.md): постановка задачи,
+Основной артефакт первой темы — [`design_doc.md`](design_doc.md): постановка задачи,
 признаки и целевая переменная, метрики (MAE/RMSE/R² и целевые значения), архитектура,
 контракты API, план версионирования данных и экспериментов, мониторинг, риски
 и ответы на открытые вопросы.
@@ -22,11 +22,24 @@ MLOps-обвязка (DVC, MLflow, мониторинг, CI/CD, RAG-чат).
 
 | № | Тема | Ветка | Что внутри |
 | --- | --- | --- | --- |
-| 1 | Разработка дизайн-документа | [`design-doc`](https://github.com/Maruuusik/mlops/tree/design-doc) | `disign_doc.md` |
+| 1 | Разработка дизайн-документа | [`design-doc`](https://github.com/Maruuusik/mlops/tree/design-doc) | `design_doc.md` |
 | 2 | Внедрение DVC | `dvc` | версионирование `data/`, `features/`, пайплайн `dvc.yaml` |
 | 3 | Внедрение MLflow | `mlflow` | трекинг экспериментов, Model Registry, загрузка `champion` |
 | 4 | Внедрение дашборда мониторинга, CI/CD GitHub Actions | `monitoring-ci-cd` | SQLite-логи, `/dashboard`, `locustfile.py`, `.github/workflows/ci.yml` |
 | 5 | Внедрение чата Haystack + Ollama | `haystack-chat` | `extract_descriptions.py`, `service/llm_chat.py`, UI чата |
+
+### Соответствие методичке
+
+| Требование методички | Где выполнено |
+| --- | --- |
+| Дизайн-документ в корне проекта | `design_doc.md` |
+| `dvc init`, remote **вне** папки проекта, папка `data` под контролем DVC | `.dvc/config` (`url = ../../mlops-dvcstore`), `data.dvc` |
+| `dvc push` / `dvc pull` для нескольких наборов xlsx | четыре набора в `data/`, команды в разделе «DVC» |
+| MLflow — отдельное приложение в отдельной консоли, порт 5000 у MLflow, Flask на 5500 | `mlflow ui --port 5000`; `python service/app.py` → `http://127.0.0.1:5500` |
+| Дашборд мониторинга, история запросов в SQLite | `GET /dashboard`, `service/db.py`, `service/predictions.db` |
+| CI-пайплайн: линтер и тесты | `.github/workflows/ci.yml` (`ruff check .`, `pytest`) |
+| Haystack RAG + Ollama, каждое объявление векторизуется в `extract_descriptions.py`, топ-K описаний в контексте | `extract_descriptions.py` (таблица `embeddings`), `service/llm_chat.py` (`top_k`) |
+| Модели `qwen2.5:3b` (генерация) и `nomic-embed-text` (эмбеддинги) | `.env.example`, `service/llm_chat.py`, страница `/chat` |
 
 ## Архитектура сервиса
 
@@ -112,6 +125,23 @@ dvc repro
 | `dvc.lock` | зафиксированные хеши входов и выходов стадии |
 | `scripts/generate_sample_data.py` | генератор синтетических выгрузок domclick |
 
+### Несколько наборов данных: push/pull по отдельности
+
+В `data/` лежат четыре независимых набора (Москва, Санкт-Петербург, Казань,
+Новосибирск), все — под одним `data.dvc`. DVC умеет заливать и забирать их как
+все вместе, так и по отдельности:
+
+```sh
+dvc push                                                   # все наборы в remote
+dvc push data/domclick_москва.xlsx data/domclick_казань.xlsx   # только нужные
+dvc pull data/domclick_казань.xlsx                          # вернуть один набор
+dvc status                                                  # проверить, что всё синхронно
+```
+
+Новая версия набора (например, свежая выгрузка вместо старой) фиксируется так:
+`dvc add data` → новый хеш в `data.dvc` → `git commit` → `dvc push`. Прежняя версия
+остаётся в кеше/remote, вернуться к ней — `git checkout <commit> -- data.dvc && dvc checkout`.
+
 Воспроизведение на чистой машине:
 
 ```sh
@@ -139,8 +169,12 @@ dvc remote modify local url /абсолютный/путь/к/mlops-dvcstore
 ```sh
 dvc repro                     # подготовить features/train_features.csv
 python train.py               # обучить linear / ridge / forest и выбрать лучшую по MAE
-mlflow ui --backend-store-uri sqlite:///mlflow.db   # UI на http://127.0.0.1:5000
+# MLflow UI — отдельное приложение, поднимается в отдельной консоли:
+mlflow ui --backend-store-uri sqlite:///mlflow.db --port 5000   # UI на http://127.0.0.1:5000
 ```
+
+Порт `5000` у MLflow и порт `5500` у Flask-сервиса разведены специально: `mlflow ui`
+крутится в своей консоли, приложение — в своей, они не конфликтуют.
 
 Что попадает в эксперимент `flat_price`:
 
@@ -176,8 +210,8 @@ MODEL_NAME=baseline_const python service/app.py   # константный бе�
 
 ```sh
 python service/app.py
-# форма:    http://127.0.0.1:5000/
-# дашборд:  http://127.0.0.1:5000/dashboard
+# форма:    http://127.0.0.1:5500/
+# дашборд:  http://127.0.0.1:5500/dashboard
 ```
 
 Дашборд показывает число запросов, долю ошибок, среднюю и максимальную латентность,
@@ -186,8 +220,8 @@ python service/app.py
 Нагрузочное тестирование — `locustfile.py` (предикты + дашборд + главная страница):
 
 ```sh
-python -m locust -f locustfile.py --host http://127.0.0.1:5000                        # UI на :8089
-python -m locust -f locustfile.py --host http://127.0.0.1:5000 --headless -u 20 -r 5 -t 30s
+python -m locust -f locustfile.py --host http://127.0.0.1:5500                        # UI на :8089
+python -m locust -f locustfile.py --host http://127.0.0.1:5500 --headless -u 20 -r 5 -t 30s
 ```
 
 ## CI/CD (GitHub Actions)
@@ -215,24 +249,38 @@ pytest
 тексты объявлений, а не только на числовые признаки.
 
 1. `extract_descriptions.py` собирает описания, адреса и метро в `features/listings.db`
-   (таблица `listings`, по одному объявлению на строку).
-2. `service/llm_chat.py` строит пайплайн: `OllamaTextEmbedder` → `InMemoryEmbeddingRetriever`
-   → `ChatPromptBuilder` → `OllamaChatGenerator`. Индекс эмбеддингов строится один раз
-   при первом запросе и кешируется в памяти процесса.
-3. `service/app.py` отдаёт страницу `/chat` и эндпоинт `POST /api/chat`.
+   (таблица `listings`, по одному объявлению на строку) и **там же векторизует каждое
+   объявление** моделью `nomic-embed-text` через Ollama — векторы пишутся в таблицу
+   `embeddings` той же базы (float32 BLOB, `dim`, имя модели). Так тяжёлая векторизация
+   выполняется один раз при сборке базы, а не на первом запросе пользователя.
+2. `service/llm_chat.py` грузит готовые векторы в `InMemoryDocumentStore` и собирает
+   пайплайн: `OllamaTextEmbedder` (эмбеддинг вопроса) → `InMemoryEmbeddingRetriever(top_k)`
+   → `ChatPromptBuilder` → `OllamaChatGenerator`. Топ-K ближайших описаний подставляются
+   в промпт как контекст. Если векторов в базе нет (старая база или `--skip-embeddings`),
+   они досчитываются при первом запросе.
+3. `service/app.py` отдаёт страницу `/chat` и эндпоинт `POST /api/chat`
+   (`top_k` по умолчанию 5, можно передать в теле запроса).
 
 ```sh
-python extract_descriptions.py     # data/*.xlsx -> features/listings.db
-ollama serve                       # локальный сервер Ollama
-ollama pull qwen3:0.6b             # генерация ответа
+ollama serve                       # локальный сервер Ollama (по умолчанию :11434)
+ollama pull qwen2.5:3b             # генерация ответа
 ollama pull nomic-embed-text       # эмбеддинги для поиска
-python service/app.py              # форма чата: http://127.0.0.1:5000/chat
+python extract_descriptions.py     # data/*.xlsx -> listings + embeddings
+# офлайн-вариант: python extract_descriptions.py --skip-embeddings
+python service/app.py              # форма чата: http://127.0.0.1:5500/chat
+```
+
+Проверить, что векторы легли в базу:
+
+```sh
+python -c "import sqlite3; c=sqlite3.connect('features/listings.db'); \
+print(c.execute('SELECT model, dim, COUNT(*) FROM embeddings GROUP BY model, dim').fetchone())"
 ```
 
 Запрос к API и ответ:
 
 ```sh
-curl -X POST http://127.0.0.1:5000/api/chat \
+curl -X POST http://127.0.0.1:5500/api/chat \
   -H "Authorization: Bearer $APP_TOKEN" -H "Content-Type: application/json" \
   -d '{"question": "двушка с ремонтом рядом с метро", "top_k": 5}'
 ```
