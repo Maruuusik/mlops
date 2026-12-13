@@ -2,9 +2,9 @@
 
 Запуск (сервис уже поднят):
 
-    .venv/Scripts/python -m locust -f locustfile.py --host http://127.0.0.1:5000
+    .venv/Scripts/python -m locust -f locustfile.py --host http://127.0.0.1:5500
     # без веб-интерфейса:
-    .venv/Scripts/python -m locust -f locustfile.py --host http://127.0.0.1:5000 \
+    .venv/Scripts/python -m locust -f locustfile.py --host http://127.0.0.1:5500 \
         --headless -u 20 -r 5 -t 30s
 
 Токен берётся из переменной окружения ``APP_TOKEN`` (по умолчанию ``change_me``,
