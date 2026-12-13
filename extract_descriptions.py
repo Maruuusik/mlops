@@ -1,16 +1,22 @@
-"""extract_descriptions.py — складывает описания объявлений в SQLite для RAG-чата.
+"""extract_descriptions.py — собирает базу объявлений для RAG-чата (тексты + векторы).
 
 Для чата по объявлениям нужны не только числа, но и текст: описания, адреса,
 метро. Скрипт читает те же Excel-выгрузки, что и ``preprocess.py`` (их же
-версионирует DVC), и собирает таблицу ``listings`` в ``features/listings.db``.
+версионирует DVC), и делает две вещи:
+
+1. собирает таблицу ``listings`` в ``features/listings.db`` (текст объявления и метаданные);
+2. **векторизует каждое объявление** моделью ``nomic-embed-text`` через Ollama и
+   сохраняет вектор в таблицу ``embeddings`` той же базы — сервис при запросе только
+   ищет по готовым векторам, а не считает их на лету.
 
 Запуск::
 
-    python extract_descriptions.py                      # data/*.xlsx -> features/listings.db
-    python extract_descriptions.py --data data --db features/listings.db
+    python extract_descriptions.py                     # data/*.xlsx -> база + векторы
+    python extract_descriptions.py --skip-embeddings   # офлайн: только тексты
+    python extract_descriptions.py --embed-model nomic-embed-text --ollama-url http://localhost:11434
 
 Чат использует базу через ``service/llm_chat.py`` (Haystack + Ollama): сначала
-находит похожие по смыслу объявления, затем отвечает по их текстам со ссылками.
+находит top-K похожих по смыслу объявлений, затем отвечает по их текстам со ссылками.
 """
 
 import argparse
@@ -19,16 +25,23 @@ import os
 import re
 import sqlite3
 import sys
+from array import array
+from datetime import datetime, timezone
 
 import pandas as pd
 
 from preprocess import extract_features_from_text, extract_id_from_url, find_id_column
+
+DEFAULT_EMBED_MODEL = "nomic-embed-text"
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+BATCH_SIZE = 16
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS listings (
     id           TEXT PRIMARY KEY,
     url          TEXT NOT NULL,
     title        TEXT,
+    content      TEXT,
     description  TEXT,
     price        INTEGER,
     rooms        INTEGER,
@@ -41,6 +54,20 @@ CREATE TABLE IF NOT EXISTS listings (
     source_file  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_listings_city ON listings (city);
+
+-- Векторная база: по одному эмбеддингу на объявление, считается при сборке базы
+CREATE TABLE IF NOT EXISTS embeddings (
+    id     TEXT PRIMARY KEY REFERENCES listings (id) ON DELETE CASCADE,
+    model  TEXT NOT NULL,
+    dim    INTEGER NOT NULL,
+    vector BLOB NOT NULL
+);
+
+-- Служебные сведения: какой моделью считались векторы и когда
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 
@@ -114,6 +141,85 @@ def build_title(numbers: dict) -> str:
     return " · ".join(parts)
 
 
+def document_text(listing: dict) -> str:
+    """Текст объявления для векторизации и промпта — единый источник для чата."""
+    parts = [
+        listing.get("title") or "",
+        f"Адрес: {listing['address']}" if listing.get("address") else "",
+        f"Метро: {listing['metro']}" if listing.get("metro") else "",
+        f"Цена: {listing['price']} ₽" if listing.get("price") else "",
+        listing.get("description") or "",
+    ]
+    return "\n".join(part for part in parts if part)
+
+
+def pack_vector(vector) -> bytes:
+    """float32-массив -> BLOB: компактно и достаточно точно для косинусной близости."""
+    return array("f", vector).tobytes()
+
+
+def unpack_vector(blob: bytes) -> list:
+    """BLOB -> список float (обратная операция к pack_vector)."""
+    values = array("f")
+    values.frombytes(blob)
+    return values.tolist()
+
+
+def _make_embedder(model: str, url: str):
+    """OllamaDocumentEmbedder из Haystack; импорт ленивый — haystack тяжёлый."""
+    from haystack_integrations.components.embedders.ollama import OllamaDocumentEmbedder
+
+    return OllamaDocumentEmbedder(model=model, url=url, batch_size=BATCH_SIZE)
+
+
+def embed_listings(listings: list[dict], model: str, url: str) -> dict:
+    """Векторизует каждое объявление через Ollama и возвращает {id: вектор}."""
+    from haystack import Document
+
+    documents = [
+        Document(content=item.get("content") or document_text(item), meta={"id": item["id"]})
+        for item in listings
+    ]
+    embedder = _make_embedder(model, url)
+    try:
+        embedded = embedder.run(documents=documents)["documents"]
+    except Exception as exc:  # noqa: BLE001 — сеть/Ollama/таймаут
+        raise RuntimeError(
+            f"Не удалось получить эмбеддинги из Ollama ({url}, модель {model}): {exc}. "
+            f"Проверьте, что Ollama запущен и модель скачана: ollama pull {model}"
+        ) from exc
+    return {doc.meta["id"]: doc.embedding for doc in embedded}
+
+
+def write_embeddings(db_path: str, vectors: dict, model: str) -> int:
+    """Сохраняет векторы в таблицу embeddings (только для объявлений из listings)."""
+    if not vectors:
+        return 0
+    with sqlite3.connect(db_path) as connection:
+        connection.executescript(SCHEMA)
+        known = {row[0] for row in connection.execute("SELECT id FROM listings")}
+        rows = [
+            (listing_id, model, len(vector), pack_vector(vector))
+            for listing_id, vector in vectors.items()
+            if listing_id in known and vector
+        ]
+        connection.execute("DELETE FROM embeddings")
+        connection.executemany(
+            "INSERT OR REPLACE INTO embeddings (id, model, dim, vector) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        for key, value in (
+            ("embedding_model", model),
+            ("embedded_at", datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            ("embedded_count", str(len(rows))),
+        ):
+            connection.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+            )
+        connection.commit()
+    return len(rows)
+
+
 def row_to_listing(row, roles: dict, source_file: str) -> dict | None:
     """Превращает строку выгрузки в запись таблицы listings."""
     url = flatten(row.get(roles["url"], "")) if roles["url"] is not None else ""
@@ -130,7 +236,7 @@ def row_to_listing(row, roles: dict, source_file: str) -> dict | None:
     if not str(url).startswith("http"):
         url = f"https://domclick.ru/card/sale__flat__{listing_id}"
 
-    return {
+    listing = {
         "id": listing_id,
         "url": url,
         "title": build_title(numbers) or description[:80],
@@ -145,6 +251,9 @@ def row_to_listing(row, roles: dict, source_file: str) -> dict | None:
         "city": parse_city(address),
         "source_file": source_file,
     }
+    # content — ровно тот текст, который векторизуется и попадает в промпт чата
+    listing["content"] = document_text(listing)
+    return listing
 
 
 def read_excel(path: str) -> pd.DataFrame:
@@ -175,20 +284,30 @@ def collect(data_dir: str) -> list[dict]:
 
 
 def write_db(listings: list[dict], db_path: str) -> int:
-    """Пересоздаёт таблицу listings и записывает собранные объявления."""
+    """Пересоздаёт таблицы базы и записывает собранные объявления."""
     os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    rows = []
+    for item in listings:
+        row = dict(item)
+        row.setdefault("content", document_text(row))
+        rows.append(row)
     with sqlite3.connect(db_path) as connection:
+        # База — артефакт сборки: пересоздать схему надёжнее, чем мигрировать
+        connection.executescript(
+            "DROP TABLE IF EXISTS embeddings;"
+            "DROP TABLE IF EXISTS listings;"
+            "DROP TABLE IF EXISTS meta;"
+        )
         connection.executescript(SCHEMA)
-        connection.execute("DELETE FROM listings")
         connection.executemany(
             """
             INSERT OR REPLACE INTO listings
-                (id, url, title, description, price, rooms, area, floor,
+                (id, url, title, content, description, price, rooms, area, floor,
                  total_floors, address, metro, city, source_file)
-            VALUES (:id, :url, :title, :description, :price, :rooms, :area, :floor,
+            VALUES (:id, :url, :title, :content, :description, :price, :rooms, :area, :floor,
                     :total_floors, :address, :metro, :city, :source_file)
             """,
-            listings,
+            rows,
         )
         connection.commit()
     return len(listings)
@@ -198,10 +317,27 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(description="Описания объявлений -> SQLite для RAG-чата")
+    parser = argparse.ArgumentParser(
+        description="Описания объявлений -> SQLite с векторами для RAG-чата"
+    )
     parser.add_argument("--data", default="data", help="папка с xlsx-выгрузками")
     parser.add_argument("--db", default=os.path.join("features", "listings.db"),
                         help="путь к SQLite-базе")
+    parser.add_argument(
+        "--embed-model",
+        default=os.getenv("OLLAMA_EMBED_MODEL", DEFAULT_EMBED_MODEL),
+        help="модель эмбеддингов Ollama",
+    )
+    parser.add_argument(
+        "--ollama-url",
+        default=os.getenv("OLLAMA_URL", DEFAULT_OLLAMA_URL),
+        help="адрес сервера Ollama",
+    )
+    parser.add_argument(
+        "--skip-embeddings",
+        action="store_true",
+        help="не векторизовать объявления (офлайн-режим: сервис посчитает векторы сам)",
+    )
     args = parser.parse_args()
 
     listings = collect(args.data)
@@ -211,6 +347,25 @@ def main() -> None:
     total = write_db(listings, args.db)
     with_description = sum(1 for item in listings if item["description"])
     print(f"\nСохранено {total} объявлений в '{args.db}' (с описанием: {with_description})")
+
+    if args.skip_embeddings:
+        print("Векторизация пропущена (--skip-embeddings): чат посчитает её при первом запросе.")
+        return
+
+    print(f"Векторизую {total} объявлений моделью '{args.embed_model}' ({args.ollama_url})...")
+    try:
+        vectors = embed_listings(listings, args.embed_model, args.ollama_url)
+    except RuntimeError as exc:
+        print(f"\n⚠ {exc}")
+        print(
+            "Тексты сохранены, векторы нет: чат построит индекс лениво при первом запросе. "
+            "Чтобы дописать векторы — запустите скрипт снова, когда Ollama будет доступен."
+        )
+        raise SystemExit(1) from exc
+
+    saved = write_embeddings(args.db, vectors, args.embed_model)
+    dim = len(next(iter(vectors.values()))) if vectors else 0
+    print(f"Сохранено {saved} векторов (dim={dim}) в таблицу embeddings базы '{args.db}'")
 
 
 if __name__ == "__main__":

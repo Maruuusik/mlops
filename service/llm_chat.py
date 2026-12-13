@@ -7,10 +7,14 @@
 3. ``ChatPromptBuilder`` подставляет их тексты в промпт;
 4. ``OllamaChatGenerator`` формулирует ответ по-русски и ссылается на объявления.
 
-Векторизация всех объявлений выполняется один раз при первом запросе и
-кешируется в памяти процесса, поэтому нужен запущенный Ollama:
+Векторы объявлений считает ``extract_descriptions.py`` и хранит в таблице
+``embeddings`` базы ``features/listings.db``; сервис только загружает их в память.
+Если векторов в базе нет (старая база или запуск с ``--skip-embeddings``), они
+досчитываются через Ollama при первом запросе и кешируются в процессе.
 
-    ollama pull qwen3:0.6b          # модель генерации
+Модели Ollama (по рекомендации методички):
+
+    ollama pull qwen2.5:3b          # модель генерации
     ollama pull nomic-embed-text    # модель эмбеддингов
 
 Настройки окружения: ``OLLAMA_URL``, ``OLLAMA_MODEL``, ``OLLAMA_EMBED_MODEL``,
@@ -19,6 +23,7 @@
 
 import os
 import sqlite3
+from array import array
 from functools import lru_cache
 
 SERVICE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -48,7 +53,7 @@ def settings() -> dict:
     """Настройки подключения к Ollama (читаются при каждом запросе)."""
     return {
         "url": os.getenv("OLLAMA_URL", "http://localhost:11434"),
-        "chat_model": os.getenv("OLLAMA_MODEL", "qwen3:0.6b"),
+        "chat_model": os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
         "embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text"),
     }
 
@@ -58,8 +63,15 @@ def listings_db_path() -> str:
     return os.getenv("LISTINGS_DB", DEFAULT_DB_PATH)
 
 
+def unpack_vector(blob: bytes) -> list:
+    """BLOB с float32-вектором -> список float (формат из extract_descriptions.py)."""
+    values = array("f")
+    values.frombytes(blob)
+    return values.tolist()
+
+
 def load_documents(db_path: str | None = None) -> list:
-    """Читает объявления из SQLite и превращает их в haystack Document."""
+    """Читает объявления и готовые векторы из SQLite и собирает haystack Document."""
     from haystack import Document
 
     path = db_path or listings_db_path()
@@ -71,31 +83,44 @@ def load_documents(db_path: str | None = None) -> list:
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     try:
-        rows = connection.execute(
-            """
-            SELECT id, url, title, description, price, rooms, area, floor,
-                   total_floors, address, metro, city
-            FROM listings
-            """
-        ).fetchall()
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(listings)")}
+        select = [
+            "id", "url", "title", "description", "price", "rooms", "area", "floor",
+            "total_floors", "address", "metro", "city",
+        ]
+        if "content" in columns:  # базы, собранные extract_descriptions.py
+            select.append("content")
+        rows = connection.execute(f"SELECT {', '.join(select)} FROM listings").fetchall()
+
+        vectors = {}
+        try:
+            vectors = {
+                row["id"]: unpack_vector(row["vector"])
+                for row in connection.execute("SELECT id, vector FROM embeddings")
+            }
+        except sqlite3.OperationalError:
+            pass  # база без векторизации — досчитаем при первом запросе
     finally:
         connection.close()
 
     documents = []
     for row in rows:
-        parts = [
-            row["title"] or "",
-            f"Адрес: {row['address']}" if row["address"] else "",
-            f"Метро: {row['metro']}" if row["metro"] else "",
-            f"Цена: {row['price']} ₽" if row["price"] else "",
-            row["description"] or "",
-        ]
-        content = "\n".join(part for part in parts if part)
+        content = row["content"] if "content" in columns else None
+        if not content:
+            parts = [
+                row["title"] or "",
+                f"Адрес: {row['address']}" if row["address"] else "",
+                f"Метро: {row['metro']}" if row["metro"] else "",
+                f"Цена: {row['price']} ₽" if row["price"] else "",
+                row["description"] or "",
+            ]
+            content = "\n".join(part for part in parts if part)
         if not content:
             continue
         documents.append(
             Document(
                 content=content,
+                embedding=vectors.get(row["id"]),
                 meta={
                     "id": row["id"],
                     "url": row["url"],
@@ -116,23 +141,30 @@ def load_documents(db_path: str | None = None) -> list:
 
 @lru_cache(maxsize=1)
 def _index():
-    """Индекс объявлений: документы с эмбеддингами + store. Строится один раз."""
+    """Индекс объявлений в памяти: готовые векторы из базы + store. Строится один раз."""
     from haystack.document_stores.in_memory import InMemoryDocumentStore
-    from haystack_integrations.components.embedders.ollama import OllamaDocumentEmbedder
 
-    config = settings()
     documents = load_documents()
-    embedder = OllamaDocumentEmbedder(model=config["embed_model"], url=config["url"])
-    try:
-        embedded = embedder.run(documents=documents)["documents"]
-    except Exception as exc:  # noqa: BLE001 — сеть/Ollama недоступны
-        raise RuntimeError(
-            f"Не удалось получить эмбеддинги из Ollama ({config['url']}, "
-            f"модель {config['embed_model']}): {exc}. Проверьте, что Ollama запущен и модель скачана."
-        ) from exc
+    missing = [doc for doc in documents if not doc.embedding]
+    if missing:
+        # Обычно векторы уже посчитаны extract_descriptions.py — считаем только недостающие
+        from haystack_integrations.components.embedders.ollama import OllamaDocumentEmbedder
+
+        config = settings()
+        embedder = OllamaDocumentEmbedder(model=config["embed_model"], url=config["url"])
+        try:
+            embedded = embedder.run(documents=missing)["documents"]
+        except Exception as exc:  # noqa: BLE001 — сеть/Ollama недоступны
+            raise RuntimeError(
+                f"Не удалось получить эмбеддинги из Ollama ({config['url']}, "
+                f"модель {config['embed_model']}): {exc}. Проверьте, что Ollama запущен "
+                "и модель скачана, а база собрана с векторами: python extract_descriptions.py"
+            ) from exc
+        by_id = {doc.meta.get("id"): doc for doc in embedded}
+        documents = [by_id.get(doc.meta.get("id"), doc) for doc in documents]
 
     store = InMemoryDocumentStore()
-    store.write_documents(embedded)
+    store.write_documents(documents)
     return store
 
 

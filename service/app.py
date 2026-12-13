@@ -37,7 +37,7 @@ config = {
 }
 
 from flask_cors import CORS
-cors = CORS(app, resources={r"/api/*": {"origins": config.get("ORIGIN", "http://localhost:5000")}})
+cors = CORS(app, resources={r"/api/*": {"origins": config.get("ORIGIN", "http://localhost:5500")}})
 
 from flask_httpauth import HTTPTokenAuth
 auth = HTTPTokenAuth(scheme='Bearer')
@@ -216,7 +216,7 @@ if __name__ == "__main__":
         default="127.0.0.1",
         help="Адрес, на котором поднимается сервис",
     )
-    parser.add_argument("--port", type=int, default=5000, help="Порт сервиса")
+    parser.add_argument("--port", type=int, default=5500, help="Порт сервиса (MLflow UI занимает 5000)")
     args = parser.parse_args()
 
     app.config["predict"] = load_predictor(args.model)
